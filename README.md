@@ -1,9 +1,9 @@
 # softtau
 
-`softtau` is an R package for researchers to fit the unfolding model. It maps 
-rank order data to a latent Euclidean configuration such that the distance from 
-a subject's "ideal" point to each object recovers their preference for them. The 
-`softtau` loss function is a differentiable surrogate to Kendall's tau. 
+`softtau` is an R package for researchers to fit the unfolding model with the 
+`soft-tau` loss function, a differentiable surrogate to Kendall's tau. 
+It maps rank order data to a latent Euclidean configuration such that the distances from 
+each subject's "ideal" point to the objects recovers their rank order. 
 
 ## Installation
 `softtau` requires R 4.1.0 or later. Download or clone this repository, then 
