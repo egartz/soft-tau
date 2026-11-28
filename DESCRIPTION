@@ -1,0 +1,37 @@
+Package: softtau
+Title: Soft Kendall's Tau for Ordinal Unfolding
+Version: 0.1.0
+Authors@R:
+    person("Elinor", "Gartz", email = "egartz@umich.edu", role = c("aut", "cre"))
+Description: Fits Euclidean unfolding models to complete strict rankings
+    using a differentiable surrogate for Kendall's tau. Provides tools for
+    simulating hypercube data, evaluating rank recovery, comparing with
+    ordinal stress majorization, and visualizing fitted configurations.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Depends: R (>= 4.1.0)
+Imports:
+    digest,
+    stats,
+    torch,
+    utils
+Suggests:
+    colorspace,
+    dplyr,
+    ggplot2,
+    ggrepel,
+    gtools,
+    here,
+    knitr,
+    patchwork,
+    plotly,
+    purrr,
+    rcdd,
+    rmarkdown,
+    scales,
+    shiny,
+    smacof,
+    tibble,
+    tidyr
+Roxygen: list(markdown = TRUE)
+RoxygenNote: 7.3.1

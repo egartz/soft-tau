@@ -1,0 +1,254 @@
+---
+title: "Hypercube Activation Function Benchmark"
+output:
+  html_document:
+    toc: true
+  pdf_document:
+    toc: true
+params:
+  refit: false
+---
+
+## Purpose
+
+This benchmark evaluates rank order recovery with Kendall's tau across 13 configurations with different soft-tau algorithimic settings. It also compares the Kendall's tau of the lowest-loss start with the maximum Kendall's tau across starts.
+
+## Set-up
+
+`here` is used to locate the manifest and fit results, and `knitr` to set figure alignment and format tables. It uses `dplyr` to join and summarize fits, and `ggplot2` to plot activation curves and fit results. The base R packages `utils` and `stats` handle CSVs, and descriptive statistics.
+
+```{r setup-paths, message=FALSE}
+# Set the input and output paths and the default chunk options.
+here::i_am("benchmark/hypercube_hyperparameters.Rmd")
+exp_dir <- here::here("benchmark", "data", "hyperparameters")
+results_file <- file.path(exp_dir, "hpc_upload_results.csv")
+refit_dir <- here::here("benchmark", "generated", "hypercube_hyperparameters_reproduction")
+knitr::opts_chunk$set(echo = TRUE, fig.align = "center")
+```
+
+## Data
+
+`activation_dataset_manifest.csv` records the run ID, dataset hash, generation seed, and dimensions for 90 synthetic dataset IDs. `generate_hypercube()` samples 40 subject coordinates and `M` object coordinates uniformly from `[-1, 1]^5` and ranks objects by distance for each subject. There are 30 dataset IDs at each `M = 5, 8, 12`, with 29, 28, and 27 distinct generation seeds, respectively.
+
+`hpc_upload_results.csv` stores 23,400 fit rows keyed by dataset ID, activation configuration, fitted dimension, and optimization seed. Each row includes fit status, elapsed seconds, final loss, mean Kendall's tau, exact recovery rate, and the number of subjects with tied fitted distances.
+
+The archived fits ran on the University of Michigan Great Lakes HPC cluster with R 4.4.3 and `torch` 0.13.0. Th slurm jobs `66682973`, `66688536`, and `66690962` used the `standard` partition. The first 12-object batches used 24 single-core array tasks, and the remaining 20,800 fits used 160 tasks.
+
+The jobs set `--cpus-per-task=1`, `OMP_NUM_THREADS=1`, and `MKL_NUM_THREADS=1`, and called `torch::torch_set_num_threads(1L)`. Each worker wrote a separate file, and the worker results were combined into the archived CSV.
+
+## Method
+
+The grid crosses the 90 dataset IDs with 13 configurations, `p_fit = 2, 5`, and optimization seeds `1:10`. The hinge and squared-hinge configurations vary `margin` over 0.05, 0.10, and 0.20 and use `alpha = 1` as a placeholder. The softplus varies `alpha` over 15 and 25 at margin 0.10. The sigmoid varies `alpha` over 3, 8, and 15, and exponential varies it over 2 and 5, both at margin 0.05.
+
+```{r build-task-grid}
+# Read the manifest and construct and check the 23,400-task grid.
+configurations <- data.frame(
+  config_id = c("hinge_m0.05", "hinge_m0.10", "hinge_m0.20",
+                "sqhinge_m0.05", "sqhinge_m0.10", "sqhinge_m0.20",
+                "softplus_a15_m0.10", "softplus_a25_m0.10",
+                "sigmoid_a3_m0.05", "sigmoid_a8_m0.05", "sigmoid_a15_m0.05",
+                "exp_a2_m0.05", "exp_a5_m0.05"),
+  activation = rep(c("hinge", "squared_hinge", "softplus", "sigmoid", "exp"),
+                   c(3L, 3L, 2L, 3L, 2L)),
+  alpha = c(rep(1, 6), 15, 25, 3, 8, 15, 2, 5),
+  margin = c(rep(c(0.05, 0.10, 0.20), 2), 0.10, 0.10, rep(0.05, 5))
+)
+manifest <- utils::read.csv(file.path(exp_dir, "activation_dataset_manifest.csv"))
+tasks <- merge(manifest[c("M", "run_id")], configurations, by = NULL)
+tasks <- merge(tasks, expand.grid(p_fit = c(2L, 5L), seed = 1:10), by = NULL)
+stopifnot(nrow(manifest) == 90L, !anyDuplicated(manifest$run_id),
+          nrow(tasks) == 23400L)
+```
+
+When `refit = TRUE`, `pkgload::load_all()` loads the checkout and `torch::torch_set_num_threads(1L)` sets the number of torch threads. `generate_hypercube()` regenerates datasets from the manifest and checks each run ID and hash.
+
+```{r generate-datasets, eval=params$refit}
+pkgload::load_all(here::here(), export_all = FALSE, quiet = TRUE)
+torch::torch_set_num_threads(1L)
+
+runs_dir <- file.path(refit_dir, "runs")
+for (i in seq_len(nrow(manifest))) {
+  data_spec <- manifest[i, ]
+  run <- generate_hypercube(data_spec$N, data_spec$M, data_spec$p_true,
+                            data_spec$seed, data_spec$replicate,
+                            output_directory = runs_dir)
+  stopifnot(identical(run$run_id, data_spec$run_id),
+            identical(run$metadata$run_hash, data_spec$dataset_hash))
+}
+```
+
+`fit_hypercube(method = "softtau")` uses the activation, margin, and alpha in each fit. The `learning_rate = 0.05`, `steps = 2500L`, and `history_every = 250L` are fixed. New results are written to `fit_index.csv` under the refit output directory.
+
+```{r fit-models, eval=params$refit}
+# NOTE: elapsed_sec can measure cache retrieval when a fit already exists
+fitted_rows <- lapply(seq_len(nrow(tasks)), function(i) {
+  task <- tasks[i, ]
+  settings <- list(activation = task$activation, alpha = task$alpha,
+                   margin = task$margin, learning_rate = 0.05, steps = 2500L,
+                   verbose = FALSE, history_every = 250L)
+  started <- proc.time()[["elapsed"]]
+  fit <- fit_hypercube(
+    file.path(runs_dir, task$run_id), "softtau", task$p_fit, task$seed,
+    settings, output_directory = file.path(refit_dir, "fits", task$config_id)
+  )
+  fit_summary <- fit$data$fit_summary
+  data.frame(task, status = "ok", elapsed_sec = proc.time()[["elapsed"]] - started,
+             final_loss = fit_summary$optimization$final_loss,
+             mean_kendall_tau = fit_summary$overall$mean_kendall_tau,
+             proportion_perfect = fit_summary$overall$proportion_perfect,
+             fitted_ties = fit_summary$overall$subjects_with_fitted_ties)
+})
+hpc_upload_df <- dplyr::bind_rows(fitted_rows)
+utils::write.csv(hpc_upload_df, file.path(refit_dir, "fit_index.csv"), row.names = FALSE)
+```
+
+The default render reads the archived CSV. The validation checks for one row per task, `status == "ok"`, `fitted_ties == 0`, and finite mean Kendall's tau and final loss. It joins `M` from the manifest and sorts by `M`, `p_fit`, `config_id`, `run_id`, and `seed`.
+
+```{r check-fit-results}
+if (!params$refit) {
+  if (!file.exists(results_file)) {
+    stop("Missing ", results_file, ". Restore the archived CSV or render with refit = TRUE.")
+  }
+  hpc_upload_df <- utils::read.csv(results_file, stringsAsFactors = FALSE)
+}
+fit_key <- c("run_id", "config_id", "activation", "alpha", "margin", "p_fit", "seed")
+stopifnot(nrow(hpc_upload_df) == nrow(tasks), !anyDuplicated(hpc_upload_df[fit_key]),
+          nrow(dplyr::anti_join(tasks, hpc_upload_df, by = fit_key)) == 0L,
+          all(hpc_upload_df$status == "ok"), all(hpc_upload_df$fitted_ties == 0L),
+          all(is.finite(hpc_upload_df$mean_kendall_tau)), all(is.finite(hpc_upload_df$final_loss)))
+hpc_upload_df <- hpc_upload_df |>
+  dplyr::select(-dplyr::any_of("M")) |>
+  dplyr::left_join(manifest[c("run_id", "M")], by = "run_id") |>
+  dplyr::arrange(M, p_fit, config_id, run_id, seed)
+```
+
+For each dataset, configuration, and fitted dimension, `best_tau` is the largest subject-averaged Kendall's tau among the ten starts. `selected_tau` is the subject-averaged Kendall's tau at the smallest final loss, with the lowest seed used when losses tie. The standard deviation across starts are also calculated. 
+
+```{r summarize-starts}
+dataset_summary <- hpc_upload_df |>
+  dplyr::group_by(M, config_id, p_fit, run_id) |>
+  dplyr::summarise(
+    mean_tau = mean(mean_kendall_tau),
+    sd_tau = stats::sd(mean_kendall_tau),
+    best_tau = max(mean_kendall_tau),
+    selected_tau = mean_kendall_tau[which.min(final_loss)],
+    prop_perfect = mean(proportion_perfect),
+    mean_sec = mean(elapsed_sec),
+    .groups = "drop"
+  )
+```
+
+The dataset summaries within each combination of `M`, `p_fit`, and `config_id` are reported. Each condition covers 30 dataset IDs and 300 fits. For the archived fits, the denominator for exact recovery is 12,000 subject rankings per condition.
+
+```{r summarize-conditions}
+summary <- dataset_summary |>
+  dplyr::group_by(M, p_fit, config_id) |>
+  dplyr::summarise(
+    n_datasets = dplyr::n(),
+    mean_tau = mean(mean_tau),
+    mean_start_sd = mean(sd_tau),
+    mean_best_tau = mean(best_tau),
+    mean_selected_tau = mean(selected_tau),
+    prop_perfect = mean(prop_perfect),
+    mean_sec = mean(mean_sec),
+    .groups = "drop"
+  ) |>
+  dplyr::arrange(M, p_fit, dplyr::desc(mean_tau))
+```
+
+## Results
+
+```{r tabulate-configurations}
+knitr::kable(configurations)
+```
+
+The table reports all 13 configurations. Each row gives the activation, alpha, and margin.
+
+```{r plot-activation-curves, fig.width=10, fig.height=6}
+activation_labels <- c(hinge = "Hinge", squared_hinge = "Squared hinge",
+                       softplus = "Softplus", sigmoid = "Sigmoid", exp = "Exponential")
+curve_settings <- unique(configurations[c("activation", "alpha")])
+curve_settings$series <- ifelse(
+  curve_settings$activation %in% c("hinge", "squared_hinge"),
+  "No alpha", paste("Alpha", curve_settings$alpha)
+)
+curves <- dplyr::bind_rows(lapply(seq_len(nrow(curve_settings)), function(i) {
+  setting <- curve_settings[i, ]
+  penalty <- seq(-0.5, 0.5, length.out = 301L)
+  a <- setting$alpha
+  loss <- switch(setting$activation,
+    hinge = pmax(penalty, 0),
+    squared_hinge = pmax(penalty, 0)^2,
+    softplus = log1p(exp(a * penalty)) / a,
+    sigmoid = stats::plogis(a * penalty),
+    exp = exp(a * penalty)
+  )
+  data.frame(activation = setting$activation, series = setting$series, penalty, loss)
+}))
+ggplot2::ggplot(curves, ggplot2::aes(penalty, loss, linetype = series)) +
+  ggplot2::geom_vline(xintercept = 0, color = "grey65", linetype = "dotted") +
+  ggplot2::geom_line(color = "#30343B", linewidth = 0.85) +
+  ggplot2::facet_wrap(~ activation, scales = "free_y",
+                       labeller = ggplot2::as_labeller(activation_labels)) +
+  ggplot2::scale_linetype_manual(breaks = paste("Alpha", c(2, 3, 5, 8, 15, 25)), values = c(
+    "No alpha" = "solid", "Alpha 2" = "solid", "Alpha 3" = "44",
+    "Alpha 5" = "13", "Alpha 8" = "73", "Alpha 15" = "1343",
+    "Alpha 25" = "2262"
+  )) +
+  ggplot2::labs(x = "Margin minus signed distance gap", y = "Loss contribution",
+                linetype = NULL) +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(legend.position = "bottom")
+```
+
+The horizontal axis is the margin minus the signed distance gap for one subject and one ordered object pair. The vertical axis gives the loss contribution of that comparison. Each activation has a separate vertical scale, and line types identify alpha where it applies.
+
+```{r tabulate-recovery}
+knitr::kable(dplyr::filter(summary, p_fit == 2L), digits = 4,
+             caption = "Recovery in two fitted dimensions")
+knitr::kable(dplyr::filter(summary, p_fit == 5L), digits = 4,
+             caption = "Recovery in five fitted dimensions")
+```
+
+The tables report mean Kendall's tau, mean within-dataset start standard deviation, and the mean of the two start-selection scores. They also report the exact recovery rate and mean elapsed seconds. 
+
+```{r plot-loss-recovery, fig.width=10, fig.height=6}
+compressed_fits <- dplyr::filter(hpc_upload_df, M == 12L, p_fit == 2L)
+display_settings <- compressed_fits |>
+  dplyr::group_by(activation, config_id) |>
+  dplyr::summarise(avg_tau = mean(mean_kendall_tau), .groups = "drop") |>
+  dplyr::group_by(activation) |>
+  dplyr::arrange(dplyr::desc(avg_tau), config_id) |>
+  dplyr::slice_head(n = 1L) |>
+  dplyr::ungroup() |>
+  dplyr::left_join(configurations, by = c("activation", "config_id")) |>
+  dplyr::mutate(
+    setting = ifelse(activation %in% c("hinge", "squared_hinge"),
+                     sprintf("Margin %.2f", margin),
+                     sprintf("Alpha %d, margin %.2f", alpha, margin)),
+    panel = paste0(activation_labels[activation], "\n", setting)
+  )
+display_fits <- dplyr::inner_join(compressed_fits,
+                                  display_settings[c("activation", "config_id", "panel")],
+                                  by = c("activation", "config_id"))
+ggplot2::ggplot(display_fits,
+                ggplot2::aes(final_loss, mean_kendall_tau)) +
+  ggplot2::geom_point(color = "#30343B", size = 1.65, alpha = 0.5) +
+  ggplot2::facet_wrap(~ panel, scales = "free_x") +
+  ggplot2::labs(x = "Final loss", y = "Mean Kendall's tau") +
+  ggplot2::theme_minimal()
+```
+
+Each panel shows the ten starts for each of the 30 dataset IDs with 12 objects and two fitted dimensions. The code selects the configuration with the highest mean Kendall's tau within each activation, resolving ties by configuration ID. Each panel uses its own final-loss scale.
+
+## Reproducibility
+
+From the repository root, use `rmarkdown::render("benchmark/hypercube_hyperparameters.Rmd")` to summarize the archived fits. To regenerate the datasets and refit, restore the reference environment in `renv.lock`, install the torch backend, and pass `params = list(refit = TRUE)` to the same call. The data, fits, and fit index are stored under `benchmark/generated/hypercube_hyperparameters_reproduction/`. The refit runs sequentially, while the archived elapsed times come from the Slurm runs.
+
+## Session info
+
+The output lists the R version and platform. It also records the loaded package versions.
+
+```{r session-info}
+utils::sessionInfo()
+```

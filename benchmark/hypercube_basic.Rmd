@@ -1,0 +1,349 @@
+---
+title: "Hypercube Benchmark"
+output:
+  html_document:
+    toc: true
+  pdf_document:
+    toc: true
+params:
+  refit: false
+---
+
+## Purpose
+
+This benchmark evaluates rank order recovery with Kendall's tau for soft-tau and SMACOF unfolding model configurations, across different object counts and fitted dimensions. It also measures variance across the 10 random initalizations of soft-tau under each condition.
+
+## Set-up
+
+`here` is used to resolve repository paths and `knitr` to set figure alignment and format tables. It uses `dplyr` and `tidyr` to group and reshape the fit indices, `ggplot2` to draw figures, and `scales` to format an axis. The base R packages `utils` and `stats` handle CSVs and summary statistics, respectively.
+
+```{r setup-paths, message=FALSE}
+here::i_am("benchmark/hypercube_basic.Rmd")
+exp_dir <- here::here("benchmark", "data", "basic")
+softtau_dir <- file.path(exp_dir, "softtau")
+smacof_dir <- file.path(exp_dir, "smacof")
+refit_dir <- here::here("benchmark", "generated", "hypercube_basic_reproduction")
+knitr::opts_chunk$set(echo = TRUE, fig.align = "center")
+```
+
+## Data
+
+`generate_hypercube()` samples subject and object coordinates independently and uniformly from `[-1, 1]^5`. It ranks objects by Euclidean distance from each subject. The manifest contains 90 datasets with 40 subjects each and 30 replicates for each of the three object counts, `M = 5, 8, 12`.
+
+`dataset_manifest.csv` identifies datasets by `run_id` and gives `M` and `dataset_hash`. The saved fit indices contain 5,400 soft-tau starts and 540 SMACOF fits over fitted dimensions `p_fit = 1:6`. The indices contain fit status, mean Kendall's tau, and exact recovery rates where recorded. The soft-tau index also records `start_id`.
+
+```{r load-manifest}
+dataset_manifest <- utils::read.csv(file.path(exp_dir, "dataset_manifest.csv"))
+stopifnot(nrow(dataset_manifest) == 90L, !anyDuplicated(dataset_manifest$run_id))
+```
+
+## Method
+
+`fit_hypercube()` uses ordinal SMACOF with row conditionality, the default SVD initialization, `itmax = 20000L`, and `eps = 1e-4`. The soft-tau fits use `activation = "softplus"`, `alpha = 25`, `margin = 0.1`, `learning_rate = 0.05`, `steps = 2500L`, and `history_every = 250L`.
+
+```{r set-fit-options}
+smacof_settings <- list(type = "ordinal", conditionality = "row",
+                        itmax = 20000L, eps = 1e-4)
+softtau_settings <- list(activation = "softplus", alpha = 25, margin = 0.1,
+                         learning_rate = 0.05, steps = 2500L, verbose = FALSE,
+                         history_every = 250L)
+```
+
+When `refit = TRUE`, `pkgload::load_all()` loads the checkout. The SMACOF backend fits the ordinal comparison, and the torch backend runs the soft-tau optimizer. `generate_hypercube()` uses generation seed `20261019L + i`, where `i` is the row of the object-count and replicate grid. Each generated run ID and hash matches the manifest.
+
+```{r generate-datasets, eval=params$refit}
+# Regenerate the hypercube datasets and compare their IDs and hashes with the manifest
+pkgload::load_all(here::here(), export_all = FALSE, quiet = TRUE)
+
+runs_dir <- file.path(refit_dir, "runs")
+softtau_dir <- file.path(refit_dir, "multistart")
+smacof_dir <- file.path(refit_dir, "smacof")
+grid <- expand.grid(replicate = 1:30, M = c(5L, 8L, 12L))
+for (i in seq_len(nrow(grid))) {
+  run <- generate_hypercube(40L, grid$M[i], 5L, 20261019L + i,
+                            grid$replicate[i], output_directory = runs_dir)
+  expected <- match(run$run_id, dataset_manifest$run_id)
+  stopifnot(!is.na(expected),
+            identical(run$metadata$run_hash, dataset_manifest$dataset_hash[expected]))
+}
+```
+
+`fit_batch()` calls `fit_hypercube()` for each task and records warnings, elapsed seconds, mean Kendall's tau, and exact recovery. It uses `digest::digest()` to hash the settings for the task cache. Soft-tau seeds come from `benchmark/data/basic/softtau/seed_manifest.csv`, and the SMACOF grid supplies `seed = 1L` for each dataset and fitted dimension.
+
+```{r fit-models, eval=params$refit}
+# Fit both methods, reuse completed tasks, and write the fit indices.
+fit_batch <- function(tasks, method, settings, output_dir) {
+  settings_id <- digest::digest(settings, algo = "sha256")
+  fits <- lapply(seq_len(nrow(tasks)), function(i) {
+    task <- tasks[i, ]
+    target <- file.path(output_dir, "fits", task$run_id, sprintf("pfit_%02d", task$p_fit))
+    task_result <- file.path(target, sprintf("task_%04d_seed_%d_%s.rds", i, task$seed, settings_id))
+    if (file.exists(task_result)) {
+      saved <- readRDS(task_result)
+      if (file.exists(file.path(target, saved$fit_id, "fit_summary.rds"))) return(saved)
+    }
+    warnings <- character()
+    started <- proc.time()[["elapsed"]]
+    fit <- withCallingHandlers(
+      fit_hypercube(file.path(runs_dir, task$run_id), method, task$p_fit, task$seed,
+                    settings, output_directory = target),
+      warning = function(w) {
+        warnings <<- c(warnings, conditionMessage(w))
+        invokeRestart("muffleWarning")
+      }
+    )
+    metrics <- fit$data$fit_summary$overall
+    row <- data.frame(task, method = method, fit_id = fit$fit_id,
+                      status = if (length(warnings)) "warning" else "ok",
+                      warnings = if (length(warnings)) paste(unique(warnings), collapse = " | ") else NA_character_,
+                      elapsed_sec = proc.time()[["elapsed"]] - started,
+                      mean_kendall_tau = metrics$mean_kendall_tau,
+                      proportion_perfect = metrics$proportion_perfect)
+    saveRDS(row, task_result)
+    row
+  })
+  index <- dplyr::bind_rows(fits)
+  utils::write.csv(index, file.path(output_dir, "fit_index.csv"), row.names = FALSE)
+  index
+}
+
+softtau_tasks <- utils::read.csv(file.path(exp_dir, "softtau", "seed_manifest.csv"))
+smacof_tasks <- merge(dataset_manifest[c("M", "run_id", "dataset_hash")],
+                      data.frame(p_fit = 1:6, seed = 1L), by = NULL)
+softtau_df <- fit_batch(softtau_tasks, "softtau", softtau_settings, softtau_dir)
+smacof_df <- fit_batch(smacof_tasks, "smacof", smacof_settings, smacof_dir)
+```
+
+With `refit = FALSE`, `read.csv()` loads the saved method-specific fit indices from `benchmark/data/basic/`. In both cases, the number of rows, and that both indices cover the dataset IDs in the manifest are checked.
+
+```{r load-fit-indices}
+# Load the saved indices when requested and check their dataset coverage.
+if (!params$refit) {
+  softtau_df <- utils::read.csv(file.path(softtau_dir, "fit_index.csv"))
+  smacof_df <- utils::read.csv(file.path(smacof_dir, "fit_index.csv"))
+}
+stopifnot(nrow(softtau_df) == 5400L, nrow(smacof_df) == 540L,
+          setequal(softtau_df$run_id, dataset_manifest$run_id),
+          setequal(smacof_df$run_id, dataset_manifest$run_id))
+```
+
+## Results
+
+```{r tabulate-fit-status}
+# Count fits by method, status, and recorded warning or error.
+prepare_diagnostics <- function(df, method_name) {
+  df$method <- method_name
+  if (!"warnings" %in% names(df)) df$warnings <- NA_character_
+  if (!"error" %in% names(df)) df$error <- NA_character_
+  df |>
+    dplyr::group_by(method, status, issue = dplyr::coalesce(as.character(warnings), as.character(error))) |>
+    dplyr::summarise(
+      count = dplyr::n(),
+      pct_of_total = round(100 * dplyr::n() / nrow(df), 1),
+      .groups = "drop")
+}
+softtau_status <- prepare_diagnostics(softtau_df, "soft-tau")
+smacof_status  <- prepare_diagnostics(smacof_df, "SMACOF")
+status_summary <- dplyr::bind_rows(softtau_status, smacof_status) |>
+  dplyr::mutate(issue = dplyr::coalesce(issue, "No message recorded")) |>
+  dplyr::arrange(method, dplyr::desc(count))
+knitr::kable(
+  status_summary,
+  col.names = c("Method", "Status", "Warning Message", "Count", "% of Method Fits"),
+  caption = "Optimization Diagnostics for All Attempted Unfolding Model Fits"
+)
+```
+
+The table gives the count and percentage of fits in each status and message category. Each percentage uses the total number of fits for its method.
+
+```{r tabulate-rank-recovery}
+# Summarize finite Kendall scores by dataset, object count, and fitted dimension.
+softtau_by_dataset <- softtau_df |>
+  dplyr::filter(status %in% c("ok", "warning"), is.finite(mean_kendall_tau)) |>
+  dplyr::group_by(M, run_id, p_fit) |>
+  dplyr::summarise(
+    n_starts = dplyr::n_distinct(start_id),
+    mean_tau_across_starts = mean(mean_kendall_tau),
+    sd_tau_across_starts = stats::sd(mean_kendall_tau),
+    range_tau_across_starts = diff(range(mean_kendall_tau)),
+    .groups = "drop"
+  )
+stopifnot(nrow(softtau_by_dataset) == 540L, 
+          all(softtau_by_dataset$n_starts == 10L))
+# soft-tau metrics, averaged across 30 datasets 
+softtau_summary <- softtau_by_dataset |>
+  dplyr::group_by(M, p_fit) |>
+  dplyr::summarise(
+    n_datasets = dplyr::n(),
+    mean_tau_across_datasets = mean(mean_tau_across_starts),
+    sd_of_dataset_mean_tau = stats::sd(mean_tau_across_starts),
+    mean_start_sd_across_datasets = mean(sd_tau_across_starts),
+    sd_of_dataset_start_sd = stats::sd(sd_tau_across_starts),
+    median_start_sd = stats::median(sd_tau_across_starts),
+    .groups = "drop"
+  ) |>
+  dplyr::mutate(
+    se_mean_tau = sd_of_dataset_mean_tau / sqrt(n_datasets),
+    half_width_95_tau = stats::qt(0.975, df = n_datasets - 1L) * se_mean_tau,
+    lower_95_tau = mean_tau_across_datasets - half_width_95_tau,
+    upper_95_tau = mean_tau_across_datasets + half_width_95_tau,
+    se_mean_start_sd = sd_of_dataset_start_sd / sqrt(n_datasets),
+    half_width_95_start_sd = stats::qt(0.975, df = n_datasets - 1L) * se_mean_start_sd,
+    lower_95_start_sd = mean_start_sd_across_datasets - half_width_95_start_sd,
+    upper_95_start_sd = mean_start_sd_across_datasets + half_width_95_start_sd
+  )
+# SMACOF metrics
+smacof_summary <- smacof_df |>
+  dplyr::filter(status %in% c("ok", "warning"), is.finite(mean_kendall_tau)) |>
+  dplyr::group_by(M, p_fit) |>
+  dplyr::summarise(
+    mean_tau_smacof = mean(mean_kendall_tau),
+    .groups = "drop"
+  )
+condition_summary <- dplyr::left_join(softtau_summary, smacof_summary, by = c("M", "p_fit"))
+condition_summary |>
+  dplyr::transmute(
+    `M`         = M,
+    `p_fit`     = p_fit,
+    `SMACOF tau`  = sprintf("%.3f", mean_tau_smacof),
+    `soft-tau tau` = sprintf("%.3f", mean_tau_across_datasets),
+    `95% CI`    = sprintf("[%.3f, %.3f]", lower_95_tau, upper_95_tau),
+    `SD`        = sprintf("%.4f", sd_of_dataset_mean_tau)
+  ) |>
+  knitr::kable(
+    align = c("c", "c", "r", "r", "c", "r"),
+    caption = "Rank Recovery Metrics"
+  )
+```
+
+The table gives the mean Kendall's tau for each method at every `M` and `p_fit`. For soft-tau, the 10 random intializations are averaged within each condition. The soft-tau standard deviation and 95% t-interval use those dataset means.
+
+```{r plot-rank-recovery}
+# Plot condition means and the soft-tau confidence intervals.
+plot_df <- condition_summary |>
+  dplyr::select(M, p_fit, `soft-tau` = mean_tau_across_datasets, SMACOF = mean_tau_smacof, lower_95_tau, upper_95_tau) |>
+  tidyr::pivot_longer(cols = c(`soft-tau`, SMACOF), names_to = "Method", values_to = "mean_tau")
+ggplot2::ggplot(plot_df, ggplot2::aes(x = p_fit, y = mean_tau, color = Method, group = Method)) +
+  ggplot2::geom_line(linewidth = 0.8) +
+  ggplot2::geom_point(size = 2.4) +
+  ggplot2::geom_errorbar(
+    data = dplyr::filter(plot_df, Method == "soft-tau"),
+    ggplot2::aes(ymin = lower_95_tau, ymax = upper_95_tau),
+    width = 0.15, alpha = 0.7
+  ) +
+  ggplot2::facet_wrap(~ M, labeller = ggplot2::labeller(
+    M = c("5" = "5 objects", "8" = "8 objects", "12" = "12 objects")
+  )) +
+  ggplot2::scale_x_continuous(breaks = 1:6) +
+  ggplot2::scale_color_manual(values = c("soft-tau" = "#87CEEB", "SMACOF" = "#9CAF88")) +
+  ggplot2::labs(
+    x = "Fitted Dimension (p_fit)",
+    y = "Mean Kendall's tau (across datasets)",
+    title = "Rank Recovery",
+    subtitle = "soft-tau (mean Kendall's across 10 random starts with 95% CI) vs. SMACOF (SVD single-start)"
+  ) +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(legend.position = "bottom")
+```
+
+The lines show mean Kendall's tau by fitted dimension, with one panel per object count. The error bars show the 95% t-intervals for the soft-tau means.
+
+```{r plot-start-variation}
+# Plot the within-dataset standard deviations across soft-tau starts.
+ggplot2::ggplot(softtau_by_dataset, ggplot2::aes(x = factor(p_fit), y = sd_tau_across_starts)) +
+  ggplot2::geom_boxplot(outlier.shape = NA, fill = "white", color = "grey55") +
+  ggplot2::geom_jitter(width = 0.12, height = 0, alpha = 0.55, size = 1.4, color = "#87CEEB") +
+  ggplot2::facet_wrap(~ M, labeller = ggplot2::labeller(
+    M = c("5" = "5 objects", "8" = "8 objects", "12" = "12 objects")
+  )) +
+  ggplot2::labs(
+    x = "Fitted Dimension (p_fit)",
+    y = "Within-Dataset SD across 10 random starts",
+    title = "Distribution of Random Start Sensitivity across Datasets"
+  ) +
+  ggplot2::theme_minimal()
+```
+
+Each point represents the standard deviation of Kendall's tau across ten starts for one dataset and fitted dimension. The boxplots summarize these values across datasets.
+
+```{r tabulate-start-variation}
+# Tabulate the mean, median, and confidence interval for within-dataset start variation.
+condition_summary |>
+  dplyr::select(M, p_fit, n_datasets, mean_start_sd_across_datasets,
+                lower_95_start_sd, upper_95_start_sd, median_start_sd) |>
+  knitr::kable(digits = 4, caption = "Sensitivity to random starts by condition")
+```
+
+Each row gives the number of datasets and the mean and median of their within-dataset standard deviations. The bounds give a 95% t-interval for the mean.
+
+```{r plot-mean-start-variation}
+ggplot2::ggplot(condition_summary, ggplot2::aes(x = p_fit, y = mean_start_sd_across_datasets, group = 1)) +
+  ggplot2::geom_line(color = "#87CEEB", linewidth = 0.8) +
+  ggplot2::geom_point(color = "#87CEEB", size = 2.4) +
+  ggplot2::geom_errorbar(
+    ggplot2::aes(ymin = lower_95_start_sd, ymax = upper_95_start_sd),
+    width = 0.15, color = "#87CEEB", alpha = 0.8
+  ) +
+  ggplot2::facet_wrap(~ M, labeller = ggplot2::labeller(
+    M = c("5" = "5 objects", "8" = "8 objects", "12" = "12 objects")
+  )) +
+  ggplot2::scale_x_continuous(breaks = 1:6) +
+  ggplot2::scale_y_continuous(labels = scales::number_format(accuracy = 0.01)) +
+  ggplot2::labs(
+    x = "Fitted Dimension (p_fit)",
+    y = "Mean SD across 10 random starts (within-dataset)",
+    title = "soft-tau Random Start Sensitivity by Dimension",
+    subtitle = "Mean within-dataset SD across 30 replications ± 95% CI"
+  ) +
+  ggplot2::theme_minimal()
+```
+
+The plot shows the mean within-dataset standard deviation and its 95% t-interval for each fitted dimension. Panels separate the three object counts.
+
+```{r tabulate-paired-comparison}
+paired_df <- softtau_by_dataset |>
+  dplyr::inner_join(
+    dplyr::filter(smacof_df, status %in% c("ok", "warning"), is.finite(mean_kendall_tau)),
+    by = c("M", "run_id", "p_fit"),
+    suffix = c("_softtau", "_smacof")
+  ) |>
+  dplyr::mutate(diff_tau = mean_tau_across_starts - mean_kendall_tau)
+
+paired_summary <- paired_df |>
+  dplyr::group_by(M, p_fit) |>
+  dplyr::summarise(
+    n_paired = dplyr::n(),
+    mean_diff_tau = mean(diff_tau),
+    se_diff_tau = stats::sd(diff_tau) / sqrt(n_paired),
+    t_crit = stats::qt(0.975, df = n_paired - 1L),
+    ci_low = mean_diff_tau - t_crit * se_diff_tau,
+    ci_high = mean_diff_tau + t_crit * se_diff_tau,
+    p_value = if (n_paired > 1L && stats::sd(diff_tau) > 0) {
+      stats::t.test(diff_tau, mu = 0)$p.value
+    } else {
+      NA_real_
+    },
+    .groups = "drop"
+  ) |>
+  dplyr::mutate(p_holm = stats::p.adjust(p_value, method = "holm"))
+knitr::kable(
+  paired_summary |> dplyr::select(M, p_fit, n_paired, mean_diff_tau, ci_low, ci_high, p_value, p_holm),
+  digits = 4,
+  col.names = c("M", "p_fit", "Pairs", "Mean Diff (soft-tau - SMACOF)", "95% CI Low", "95% CI High", "p-value", "Holm p-value"),
+  caption = "Paired t-test Comparison of Recovery Performance across Datasets"
+)
+```
+
+The table gives the number of matched datasets, the mean soft-tau minus SMACOF difference, and a 95% t-interval for each object count and fitted dimension. It also reports two-sided p-values from `stats::t.test()` and Holm-adjusted p-values from `stats::p.adjust()`.
+
+## Reproducibility
+
+From the repository root, use `rmarkdown::render("benchmark/hypercube_basic.Rmd")` to read the saved fit indices and regenerate the tables and figures. The archive records `smacof` version 2.1-7. For fresh fits, restore the reference environment listed in `renv.lock` and pass `params = list(refit = TRUE)` to the same call. The refit writes 5,940 fits and their indices under `benchmark/generated/hypercube_basic_reproduction/`.
+
+## Session info
+
+The output lists the R version and platform. It also records the loaded package versions.
+
+```{r session-info}
+utils::sessionInfo()
+```

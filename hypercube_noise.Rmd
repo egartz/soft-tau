@@ -1,0 +1,514 @@
+---
+title: "Hypercube Noise Benchmark"
+output:
+  html_document:
+    toc: true
+  pdf_document:
+    toc: true
+params:
+  refit: false
+---
+
+## Purpose
+
+This benchmark evaluates rank order recovery with Kendall's tau for original subjects before and after adding subjects with a rank order infeasible given the  generated configuration. It compares soft-tau and SMACOF at each injection count and fitted dimension.
+
+## Set-up
+
+`here` is used to locate the input and output directories, and `knitr` to set figure alignment and format the paired-change table. It uses `dplyr` and `tidyr` to join and reshape scores, and `ggplot2` to plot them. The base R packages `utils` and `stats` handle CSVs, Kendall's tau correlations, and t-intervals.
+
+```{r setup-paths, message=FALSE}
+here::i_am("benchmark/hypercube_noise.Rmd")
+exp_dir <- here::here("benchmark", "data", "noise")
+runs_root <- here::here("benchmark", "generated", "noise_datasets")
+experiment_root <- here::here("benchmark", "generated", "outlier_experiment_N60_M10_p5")
+knitr::opts_chunk$set(echo = TRUE, fig.align = "center")
+```
+
+## Data
+
+`generate_hypercube()` samples subjects and objects uniformly and independently from `[-1, 1]^5` and ranks objects by Euclidean distance from each subject. The benchmark uses 30 replicates, each with 60 original subjects and 10 objects. The generation seed for each replicate is `20261032L - replicate`.
+
+The default render reads `benchmark/data/noise/noise_scores.csv`, which contains 540 rows, one per replicate, fitted dimension, method, and injection count. Fitted dimensions are 3, 4, and 5, and the numbers of added subjects are 0, 1, and 5. The score columns record mean and median tau for original subjects and mean tau for added subjects. The archived table also records the impossible order and the run and fit IDs.
+
+## Method
+
+When `refit = TRUE`, `pkgload::load_all()` loads the checkout, and `generate_hypercube()` saves coordinates, observed ranks, and tie flags for each replicate. The torch backend fits the soft-tau models, and `smacof` fits the ordinal comparison.
+
+```{r generate-datasets, eval=params$refit}
+# Generate 30 hypercube datasets and record their run directories
+pkgload::load_all(here::here(), export_all = FALSE, quiet = TRUE)
+
+rep_ids <- 1:30
+runs <- lapply(rep_ids, function(replicate) {
+  generate_hypercube(60L, 10L, 5L, seed = 20261032L - replicate,
+                     replicate = replicate, output_directory = runs_root)
+})
+run_dirs <- vapply(runs, function(run) run$run_directory, character(1))
+run_metadata <- lapply(runs, function(run) run$metadata)
+dir.create(experiment_root, recursive = TRUE, showWarnings = FALSE)
+```
+
+`find_one_impossible_order()` searches up to 1,000 seeded permutations per replicate. For each rank order, `order_is_possible_exact()` uses rational arithmetic from the `rcdd` package and maximizes the separation margin subject to the consecutive-object inequalities and the bounds `0 <= margin <= 1`. The rank order is feasible if the maximum margin is positive. The search uses `seed = 90000L + rep_id`.
+
+```{r define-feasibility-test, eval=params$refit}
+# Define the exact linear program and the seeded search for an infeasible rank order
+order_is_possible_exact <- function(order, object_coordinates) {
+  Oq <- rcdd::d2q(as.matrix(object_coordinates))
+  M <- nrow(Oq)
+  p <- ncol(Oq)
+  zeros <- rep("0", p)
+  # rcdd stores a*x <= b as c(0, b, -a).
+  hrep <- matrix(character(), nrow = 0L, ncol = p + 3L)
+  for (k in seq_len(M - 1L)) {
+    i <- order[k]
+    j <- order[k + 1L]
+    difference <- rcdd::qmq(Oq[j, ], Oq[i, ])
+    a <- rcdd::qxq(rep("2", p), difference)
+    norm_i <- rcdd::qsum(rcdd::qxq(Oq[i, ], Oq[i, ]))
+    norm_j <- rcdd::qsum(rcdd::qxq(Oq[j, ], Oq[j, ]))
+    b <- rcdd::qmq(norm_j, norm_i)
+    # 2*(o_j - o_i) %*% x + margin <= ||o_j||^2 - ||o_i||^2
+    hrep <- rbind(hrep, c("0", b, rcdd::qneg(a), "-1"))
+  }
+  # 0 <= margin <= 1
+  hrep <- rbind(
+    hrep,
+    c("0", "0", zeros, "1"),
+    c("0", "1", zeros, "-1")
+  )
+  fit <- rcdd::lpcdd(
+    hrep = hrep,
+    objgrd = c(zeros, "1"),
+    minimize = FALSE
+  )
+  if (fit$solution.type == "Inconsistent") return(FALSE)
+  if (fit$solution.type != "Optimal") {
+    stop("Unexpected exact LP status: ", fit$solution.type)
+  }
+  as.numeric(rcdd::qsign(fit$primal.solution[p + 1L])) > 0
+}
+find_one_impossible_order <- function(object_coordinates, seed,
+                                      max_tries = 1000L) {
+  M <- nrow(object_coordinates)
+  had_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+  if (had_seed) old_seed <- get(".Random.seed", envir = .GlobalEnv)
+  on.exit({
+    if (had_seed) {
+      assign(".Random.seed", old_seed, envir = .GlobalEnv)
+    } else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
+      rm(".Random.seed", envir = .GlobalEnv)
+    }
+  }, add = TRUE)
+
+  set.seed(seed)
+  for (attempt in seq_len(max_tries)) {
+    candidate <- sample.int(M)
+    if (!order_is_possible_exact(candidate, object_coordinates)) {
+      return(candidate) # object indices, closest to farthest
+    }
+  }
+  stop("No impossible order found in ", max_tries, " attempts.")
+}
+```
+
+The fit uses `seed = 72431L`. The algorithmic settings for soft-tau are `activation = "softplus"`, `alpha = 25`, `margin = 0.1`, `learning_rate = 0.05`, `steps = 2500L`, and `history_every = 250L`. SMACOF uses ordinal unfolding with row conditionality, `itmax = 10000L`, and `eps = 1e-4`.
+
+```{r set-fit-options}
+p_fits <- c(5L, 4L, 3L)
+fit_seed <- 72431L
+n_injected <- c(0L, 1L, 5L)
+methods <- c("softtau", "smacof")
+settings_by_method <- list(
+  softtau = list(
+    activation = "softplus",
+    alpha = 25,
+    margin = 0.1,
+    learning_rate = 0.05,
+    steps = 2500L,
+    verbose = FALSE,
+    history_every = 250L
+  ),
+  smacof = list(
+    type = "ordinal",
+    conditionality = "row",
+    itmax = 10000L,
+    eps = 1e-4
+  )
+)
+```
+
+`make_augmented_run()` adds one or five subjects with the same infeasible rank order and marks their input tie flags as false. It uses `digest::digest()` to hash the run, replicate, rank order, and number of added subjects. It saves the augmented metadata, rank matrix, and tie flags in a separate run directory.
+
+```{r define-augmented-run, eval=params$refit}
+make_augmented_run <- function(metadata, ranks, tie_flags,
+                               impossible_order, k, rep_id) {
+  augmented_dir <- file.path(
+    experiment_root,
+    sprintf("run_rep%02d_k%02d", rep_id, k)
+  )
+  # because it'll be the same for multiple fits 
+  dir.create(augmented_dir, recursive = TRUE, showWarnings = FALSE)
+
+  injected_ids <- paste0("INJECTED_", seq_len(k))
+  injected_row <- numeric(ncol(ranks))
+  injected_row[impossible_order] <- seq_len(ncol(ranks))
+
+  added_rows <- matrix(
+    rep(injected_row, times = k),
+    nrow = k,
+    byrow = TRUE,
+    dimnames = list(injected_ids, colnames(ranks))
+  )
+
+  ranks_aug <- rbind(ranks, added_rows)
+  ties_aug <- rbind(
+    tie_flags,
+    data.frame(
+      subject = injected_ids,
+      exact_tie = rep(FALSE, k),
+      stringsAsFactors = FALSE
+    )
+  )
+
+  metadata_aug <- metadata
+  metadata_aug$generation$N <- nrow(ranks_aug)
+  metadata_aug$run_hash <- digest::digest(
+    list(
+      parent_hash = metadata$run_hash,
+      replicate = rep_id,
+      impossible_order = impossible_order,
+      copies = k
+    ),
+    algo = "sha256"
+  )
+  metadata_aug$run_id <- paste0(metadata$run_id, "_outlier_k", k)
+
+  saveRDS(metadata_aug, file.path(augmented_dir, "metadata.rds"))
+  saveRDS(ranks_aug, file.path(
+    augmented_dir, "true_rank_order_matrix.rds"
+  ))
+  saveRDS(ties_aug, file.path(
+    augmented_dir, "input_tie_flags.rds"
+  ))
+
+  augmented_dir
+}
+```
+
+`score_fit()` matches columns by object ID and calculates Kendall's tau for each original or added subject with `cor(method = "kendall")`. Rows containing missing rank values or with constant ranks receive `NA`, and the means omit those values. `fit_hypercube()` excludes original subjects flagged for input ties before the scoring function is called.
+
+```{r define-score-functions}
+# NOTE: score_fit() assumes each requested subject ID exists 
+mean_or_na <- function(x) {
+  if (!length(x) || all(is.na(x))) return(NA_real_)
+  mean(x, na.rm = TRUE)
+}
+
+tau_one <- function(a, b) {
+  if (anyNA(a) || anyNA(b)) return(NA_real_)
+  if (length(unique(a)) < 2L || length(unique(b)) < 2L) {
+    return(NA_real_)
+  }
+  unname(cor(a, b, method = "kendall"))
+}
+
+score_fit <- function(fit, clean_ranks, impossible_order, k,
+                      rep_id, p_fit, method, order_label) {
+  fitted <- as.matrix(fit$data$rank_order_matrix)
+  fitted <- fitted[, colnames(clean_ranks), drop = FALSE]
+
+  clean_ids <- rownames(clean_ranks)
+  clean_tau <- vapply(clean_ids, function(id) {
+    tau_one(clean_ranks[id, ], fitted[id, ])
+  }, numeric(1))
+
+  injected_ids <- if (k > 0L) paste0("INJECTED_", seq_len(k)) else character()
+  injected_row <- numeric(ncol(clean_ranks))
+  injected_row[impossible_order] <- seq_len(ncol(clean_ranks))
+
+  injected_tau <- if (k > 0L) {
+    vapply(injected_ids, function(id) {
+      tau_one(injected_row, fitted[id, ])
+    }, numeric(1))
+  } else {
+    NA_real_
+  }
+
+  data.frame(
+    replicate = rep_id,
+    p_fit = p_fit,
+    method = method,
+    n_injected = k,
+    impossible_order = order_label,
+    clean_mean_tau = mean_or_na(clean_tau),
+    clean_median_tau = if (all(is.na(clean_tau))) {
+      NA_real_
+    } else {
+      median(clean_tau, na.rm = TRUE)
+    },
+    injected_mean_tau = mean_or_na(injected_tau),
+    stringsAsFactors = FALSE
+  )
+}
+```
+
+The refit checks the dimensions of the generated coordinates, finds one infeasible order per replicate, and calls `fit_hypercube()` for each method, dimension, and injection count. The zero-injection condition uses the original run directory. Non-zero conditions use the augmented matrices, and 540 scored fits are written to a CSV.
+
+```{r fit-models, eval=params$refit}
+# Fit both methods across replicates, dimensions, and injection counts and write the scores.
+results <- list()
+result_i <- 0L
+
+for (i in seq_along(run_dirs)) {
+  run_dir <- run_dirs[i]
+  metadata <- run_metadata[[i]]
+  rep_id <- rep_ids[i]
+  true_objects <- as.matrix(readRDS(file.path(run_dir, "true_objects.rds")))
+  true_subjects <- as.matrix(readRDS(file.path(run_dir, "true_subjects.rds")))
+  ranks <- as.matrix(
+    readRDS(file.path(run_dir, "true_rank_order_matrix.rds"))
+  )
+  # validation 
+  tie_flags <- readRDS(file.path(run_dir, "input_tie_flags.rds"))
+  if (is.null(colnames(ranks))) {
+    colnames(ranks) <- paste0("O", seq_len(ncol(ranks)))
+  }
+  if (is.null(rownames(ranks))) {
+    rownames(ranks) <- tie_flags$subject
+  }
+  if (!is.null(rownames(true_objects))) {
+    true_objects <- true_objects[colnames(ranks), , drop = FALSE]
+  }
+  if (nrow(true_objects) != 10L || ncol(true_objects) != 5L ||
+      nrow(true_subjects) != 60L || ncol(true_subjects) != 5L) {
+    stop("Unexpected matrix dimensions in replicate ", rep_id)
+  }
+  # find one impossible rank order 
+  impossible_order <- find_one_impossible_order(
+    true_objects,
+    seed = 90000L + rep_id
+  )
+  order_label <- paste(
+    colnames(ranks)[impossible_order],
+    collapse = " < "
+  )
+  tie_index <- match(rownames(ranks), tie_flags$subject)
+  if (anyNA(tie_index)) stop("Tie flags do not match rank rows.")
+  clean_keep <- !tie_flags$exact_tie[tie_index]
+  clean_ranks <- ranks[clean_keep, , drop = FALSE]
+  message("rep ", rep_id, ": impossible order ", order_label)
+  for (p_fit in p_fits) {
+    for (k in n_injected) {
+      if (k == 0L) {
+        analysis_dir <- run_dir
+      } else {
+        analysis_dir <- make_augmented_run(
+          metadata, ranks, tie_flags, impossible_order, k, rep_id
+        )
+      }
+      for (method in methods) {
+        fit_rel <- file.path(
+          "fits", sprintf("fits_rep%02d_p%d_k%02d_%s", rep_id, p_fit, k, method)
+        )
+        fit <- fit_hypercube(
+          run_directory = analysis_dir,
+          method = method,
+          p_fit = p_fit,
+          seed = fit_seed,
+          settings = settings_by_method[[method]],
+          output_directory = file.path(experiment_root, fit_rel)
+        )
+        result_i <- result_i + 1L
+        row <- score_fit(fit, clean_ranks, impossible_order, k,
+                         rep_id, p_fit, method, order_label)
+        row$fit_dir <- fit_rel
+        results[[result_i]] <- row
+      }
+    }
+  }
+}
+kendall_by_replication <- dplyr::bind_rows(results)
+stopifnot(nrow(kendall_by_replication) == 540L)
+utils::write.csv(kendall_by_replication,
+                 file.path(experiment_root, "kendall_by_replication.csv"),
+                 row.names = FALSE)
+```
+
+With `refit = FALSE`,  the archived score table is loaded. Both paths check the row count and uniqueness of `replicate`, `p_fit`, `n_injected`, and `method`.
+
+```{r load-score-table}
+# Read the saved scores when requested and check the result keys.
+if (!params$refit) {
+  kendall_by_replication <- utils::read.csv(file.path(exp_dir, "noise_scores.csv"))
+}
+noise_keys <- c("replicate", "p_fit", "n_injected", "method")
+stopifnot(nrow(kendall_by_replication) == 540L,
+          !anyDuplicated(kendall_by_replication[noise_keys]))
+```
+
+For the interval plots, the code retains finite `clean_mean_tau` values and calculates 95% t intervals across replicates. It also matches each augmented fit to the zero-injection fit for the same replicate, fitted dimension, and method. `baseline_minus_augmented` is the baseline score minus the augmented score.
+
+```{r summarize-paired-changes}
+# Calculate condition intervals and paired changes from the zero-injection baseline
+plot_data <- kendall_by_replication |>
+  dplyr::filter(is.finite(clean_mean_tau)) |>
+  dplyr::mutate(
+    method = factor(
+      method,
+      levels = c("smacof", "softtau"),
+      labels = c("SMACOF", "soft-tau")
+    )
+  )
+# mean Kendall's tau and 95% CI across replicates for each condition
+score_summary <- plot_data |>
+  dplyr::group_by(p_fit, n_injected, method) |>
+  dplyr::summarise(
+    n = dplyr::n(),
+    center = mean(clean_mean_tau),
+    ci95 = if (dplyr::n() > 1L) {
+      stats::qt(0.975, df = dplyr::n() - 1L) *
+        stats::sd(clean_mean_tau) / sqrt(dplyr::n())
+    } else {
+      NA_real_
+    },
+    .groups = "drop"
+  ) |>
+  dplyr::mutate(
+    lower = center - ci95,
+    upper = center + ci95
+  )
+
+baseline <- plot_data |>
+  dplyr::filter(n_injected == 0L) |>
+  dplyr::select(
+    replicate, p_fit, method,
+    baseline_tau = clean_mean_tau
+  )
+
+paired_differences <- plot_data |>
+  dplyr::filter(n_injected %in% c(1L, 5L)) |>
+  dplyr::left_join(
+    baseline,
+    by = c("replicate", "p_fit", "method")
+  ) |>
+  dplyr::mutate(
+    baseline_minus_augmented = baseline_tau - clean_mean_tau
+  ) |>
+  dplyr::filter(is.finite(baseline_minus_augmented))
+
+paired_summary <- paired_differences |>
+  dplyr::group_by(p_fit, n_injected, method) |>
+  dplyr::summarise(
+    n_pairs = dplyr::n(),
+    mean_difference = mean(baseline_minus_augmented),
+    sd_difference = stats::sd(baseline_minus_augmented),
+    ci95 = if (dplyr::n() > 1L) {
+      stats::qt(0.975, df = dplyr::n() - 1L) *
+        stats::sd(baseline_minus_augmented) / sqrt(dplyr::n())
+    } else {
+      NA_real_
+    },
+    .groups = "drop"
+  ) |>
+  dplyr::mutate(
+    ci_low = mean_difference - ci95,
+    ci_high = mean_difference + ci95
+  )
+```
+
+## Results
+
+```{r tabulate-replicate-scores}
+# Separate scores for each replicate and condition
+results_table <- kendall_by_replication |>
+  dplyr::select(replicate, p_fit, n_injected, method, clean_mean_tau) |>
+  tidyr::pivot_wider(
+    names_from = method,
+    values_from = clean_mean_tau
+  ) |>
+  dplyr::arrange(n_injected, p_fit, replicate)
+
+results_table
+```
+
+Each row identifies a replicate, fitted dimension, and number of added subjects. The method columns give the mean Kendall's tau for the original subjects.
+
+```{r tabulate-condition-scores}
+summary_table <- kendall_by_replication |>
+  dplyr::group_by(p_fit, n_injected, method) |>
+  dplyr::summarise(
+    n = sum(!is.na(clean_mean_tau)),
+    mean_tau = mean_or_na(clean_mean_tau),
+    sd_tau = if (sum(!is.na(clean_mean_tau)) > 1L) {
+      stats::sd(clean_mean_tau, na.rm = TRUE)
+    } else {
+      NA_real_
+    },
+    .groups = "drop"
+  )
+summary_table
+```
+
+Each row summarizes the original-subject mean Kendall's tau across replicates. The table separates the scores by method, fitted dimension, and number of added subjects.
+
+```{r plot-condition-scores, fig.width=10, fig.height=4}
+subject_colors <- c("SMACOF" = "#9CAF88", "soft-tau" = "#87CEEB")
+dodge <- ggplot2::position_dodge(width = 0.42)
+ggplot2::ggplot(score_summary, ggplot2::aes(factor(n_injected), center, color = method,
+                                            shape = method)) +
+  ggplot2::geom_errorbar(ggplot2::aes(ymin = lower, ymax = upper), width = 0.17,
+                         position = dodge) +
+  ggplot2::geom_point(position = dodge, size = 2.8) +
+  ggplot2::facet_wrap(~ p_fit, labeller = ggplot2::label_both) +
+  ggplot2::scale_color_manual(values = subject_colors) +
+  ggplot2::labs(x = "Number of added subjects", y = "Mean Kendall's tau for original subjects",
+                color = "Method", shape = "Method") +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(legend.position = "bottom")
+```
+
+The plot shows the mean original-subject Kendall's tau and its 95% t-interval for each method and injection count. Each panel represents one fitted dimension.
+
+```{r plot-paired-changes, fig.width=10, fig.height=4.4}
+ggplot2::ggplot(paired_differences, ggplot2::aes(factor(n_injected),
+                          baseline_minus_augmented, fill = method)) +
+  ggplot2::geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  ggplot2::geom_boxplot(width = 0.58, outlier.shape = NA, alpha = 0.35) +
+  ggplot2::geom_point(ggplot2::aes(color = method),
+                      position = ggplot2::position_jitterdodge(jitter.width = 0.15,
+                                                                dodge.width = 0.58, seed = 1),
+                      size = 1.5, alpha = 0.8) +
+  ggplot2::facet_wrap(~ p_fit, labeller = ggplot2::label_both) +
+  ggplot2::scale_fill_manual(values = subject_colors) +
+  ggplot2::scale_color_manual(values = subject_colors, guide = "none") +
+  ggplot2::labs(x = "Number of added subjects", y = "Baseline tau minus augmented tau",
+                fill = "Method") +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(legend.position = "bottom")
+```
+
+The points and boxplots show baseline-minus-augmented Kendall's tau. Positive differences indicate lower tau in the augmented fit, and the dashed line marks zero.
+
+```{r tabulate-paired-changes}
+knitr::kable(
+  paired_summary |>
+    dplyr::select(p_fit, n_injected, method, n_pairs, mean_difference, sd_difference, ci_low, ci_high),
+  digits = 3,
+  caption = "Mean paired change and 95% interval for the original subjects"
+)
+```
+
+The table reports the number of pairs, mean and standard deviation of the paired differences, and the 95% t-interval for the mean difference. Rows separate the methods, fitted dimensions, and nonzero injection counts.
+
+## Reproducibility
+
+From the repository root, use `rmarkdown::render("benchmark/hypercube_noise.Rmd")` to read the 540 archived scores. To regenerate the datasets and refit, restore the reference environment in `renv.lock` and pass `params = list(refit = TRUE)` to the same call. Generated datasets are saved under `benchmark/generated/noise_datasets/`, and augmented datasets, fitted coordinates, and scores are written under `benchmark/generated/outlier_experiment_N60_M10_p5/`.
+
+## Session info
+
+The output lists the R version and platform. It also records the loaded package versions.
+
+```{r session-info}
+utils::sessionInfo()
+```
